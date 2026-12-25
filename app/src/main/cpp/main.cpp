@@ -5,17 +5,23 @@
 #include <cmath>
 #include <cstdint>
 #include <ctime>
+#include <unordered_map>
 #include <vector>
 
 namespace {
-constexpr int W = 64, H = 32, CS = 16, CN = W / CS;
+constexpr int H = 32, CS = 16, VIEW = 4;  // VIEW = jarak pandang (chunk)
 enum Block : uint8_t { AIR, GRASS, DIRT, STONE, WOOD, LEAF, TYPES };
 const float COL[TYPES][3] = {{0,0,0},{.33f,.68f,.25f},{.52f,.36f,.22f},{.52f,.52f,.55f},{.64f,.47f,.26f},{.16f,.47f,.18f}};
 
-uint8_t world[W][H][W];
-GLuint vbo[CN][CN], hud, prog;
-int count[CN][CN];
-bool dirty[CN][CN];
+struct Chunk {
+    uint8_t b[CS][H][CS] = {};
+    GLuint vbo = 0;
+    int count = 0;
+    bool dirty = true, edited = false;
+};
+std::unordered_map<uint64_t, Chunk> chunks;
+int seed = 0;
+GLuint hud, prog;
 EGLDisplay dpy = EGL_NO_DISPLAY;
 EGLSurface surf = EGL_NO_SURFACE;
 EGLContext ctx = EGL_NO_CONTEXT;
@@ -25,50 +31,71 @@ bool ground = false, jumping = false;
 int held = DIRT, moveId = -1, lookId = -1;
 float ox, oy, mx, mz, lx, ly;
 
-int get(int x, int y, int z) {
-    if (x < 0 || z < 0 || x >= W || z >= W || y < 0) return STONE;
-    return y >= H ? AIR : world[x][y][z];
-}
-
 float hashf(int x, int z) {
     uint32_t n = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(z) * 668265263u;
     n = (n ^ (n >> 13)) * 1274126177u;
     return static_cast<float>(n & 0xffff) / 65535.f;
 }
 float noise(float x, float z) {
-    int ix = static_cast<int>(x), iz = static_cast<int>(z);
+    int ix = static_cast<int>(floorf(x)), iz = static_cast<int>(floorf(z));
     float fx = x - ix, fz = z - iz;
     float a = hashf(ix, iz) + (hashf(ix + 1, iz) - hashf(ix, iz)) * fx;
     float b = hashf(ix, iz + 1) + (hashf(ix + 1, iz + 1) - hashf(ix, iz + 1)) * fx;
     return a + (b - a) * fz;
 }
 
-void generate() {
-    int seed = static_cast<int>(time(nullptr) % 1000);
-    for (int x = 0; x < W; x++)
-        for (int z = 0; z < W; z++) {
-            int top = 7 + static_cast<int>(noise((x + seed) / 14.f, z / 14.f) * 9 + noise(x / 5.f, (z + seed) / 5.f) * 3);
-            for (int y = 0; y <= top; y++) world[x][y][z] = y == top ? GRASS : (y > top - 4 ? DIRT : STONE);
+int floorDiv(int a) { return a >= 0 ? a / CS : (a + 1) / CS - 1; }
+
+int height(int x, int z) {
+    return 7 + static_cast<int>(noise((x + seed) / 14.f, z / 14.f) * 9 + noise(x / 5.f, (z + seed) / 5.f) * 3);
+}
+
+void generate(Chunk& ch, int cx, int cz) {
+    int x0 = cx * CS, z0 = cz * CS;
+    for (int x = 0; x < CS; x++)
+        for (int z = 0; z < CS; z++) {
+            int top = height(x0 + x, z0 + z);
+            for (int y = 0; y <= top; y++) ch.b[x][y][z] = y == top ? GRASS : (y > top - 4 ? DIRT : STONE);
         }
-    for (int x = 3; x < W - 3; x += 7)
-        for (int z = 3; z < W - 3; z += 7) {
-            if (hashf(x + seed, z) < .5f) continue;
-            int y = H - 1;
-            while (y > 0 && world[x][y][z] == AIR) y--;
+    auto put = [&](int x, int y, int z, Block b) {
+        x -= x0; z -= z0;
+        if (x >= 0 && z >= 0 && x < CS && z < CS) ch.b[x][y][z] = b;
+    };
+    // pohon di tepi chunk tetangga ikut digambar supaya daunnya tidak terpotong
+    for (int x = x0 - 2; x < x0 + CS + 2; x++)
+        for (int z = z0 - 2; z < z0 + CS + 2; z++) {
+            if (((x % 7) + 7) % 7 != 3 || ((z % 7) + 7) % 7 != 3 || hashf(x + seed, z) < .5f) continue;
+            int y = height(x, z);
             for (int dx = -2; dx <= 2; dx++)
                 for (int dz = -2; dz <= 2; dz++)
                     for (int dy = 3; dy <= 5; dy++)
-                        if (abs(dx) + abs(dz) + (dy - 3) < 4) world[x + dx][y + dy][z + dz] = LEAF;
-            for (int i = 1; i <= 4; i++) world[x][y + i][z] = WOOD;
+                        if (abs(dx) + abs(dz) + (dy - 3) < 4) put(x + dx, y + dy, z + dz, LEAF);
+            for (int i = 1; i <= 4; i++) put(x, y + i, z, WOOD);
         }
-    py = H;
+}
+
+Chunk& chunkAt(int cx, int cz) {
+    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32) | static_cast<uint32_t>(cz);
+    auto r = chunks.try_emplace(key);
+    if (r.second) generate(r.first->second, cx, cz);
+    return r.first->second;
+}
+
+uint8_t& cell(int x, int y, int z) {
+    int cx = floorDiv(x), cz = floorDiv(z);
+    return chunkAt(cx, cz).b[x - cx * CS][y][z - cz * CS];
+}
+
+int get(int x, int y, int z) {
+    if (y < 0) return STONE;
+    return y >= H ? AIR : cell(x, y, z);
 }
 
 void vert(std::vector<float>& v, float x, float y, float z, const float* c, float s) {
     v.insert(v.end(), {x, y, z, c[0] * s, c[1] * s, c[2] * s});
 }
 
-void buildChunk(int cx, int cz) {
+void buildChunk(Chunk& ch, int cx, int cz) {
     static const int D[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
     static const int Q[6][4][3] = {
         {{1,0,0},{1,1,0},{1,1,1},{1,0,1}}, {{0,0,0},{0,0,1},{0,1,1},{0,1,0}},
@@ -79,7 +106,7 @@ void buildChunk(int cx, int cz) {
     for (int x = cx * CS; x < (cx + 1) * CS; x++)
         for (int y = 0; y < H; y++)
             for (int z = cz * CS; z < (cz + 1) * CS; z++) {
-                int b = world[x][y][z];
+                int b = get(x, y, z);
                 if (b == AIR) continue;
                 float tint = .9f + hashf(x + y * 31, z - y * 17) * .2f;
                 for (int f = 0; f < 6; f++) {
@@ -88,10 +115,45 @@ void buildChunk(int cx, int cz) {
                         vert(v, x + Q[f][i][0], y + Q[f][i][1], z + Q[f][i][2], COL[b], SHADE[f] * tint);
                 }
             }
-    glBindBuffer(GL_ARRAY_BUFFER, vbo[cx][cz]);
+    if (!ch.vbo) glGenBuffers(1, &ch.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, ch.vbo);
     glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(float), v.data(), GL_STATIC_DRAW);
-    count[cx][cz] = static_cast<int>(v.size() / 6);
-    dirty[cx][cz] = false;
+    ch.count = static_cast<int>(v.size() / 6);
+    ch.dirty = false;
+}
+
+void attribs(GLuint buf) {
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    for (int i = 0; i < 2; i++) {
+        glEnableVertexAttribArray(i);
+        glVertexAttribPointer(i, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(i * 3 * sizeof(float)));
+    }
+}
+
+// Bangun chunk terdekat (maks 2 per frame), gambar, lalu buang yang jauh
+void drawWorld() {
+    int pcx = floorDiv(static_cast<int>(floorf(px))), pcz = floorDiv(static_cast<int>(floorf(pz)));
+    int budget = 2;
+    for (int r = 0; r <= VIEW; r++)
+        for (int dx = -r; dx <= r; dx++)
+            for (int dz = -r; dz <= r; dz++) {
+                if (std::max(abs(dx), abs(dz)) != r) continue;
+                Chunk& ch = chunkAt(pcx + dx, pcz + dz);
+                if (ch.dirty && budget > 0) { buildChunk(ch, pcx + dx, pcz + dz); budget--; }
+                if (!ch.vbo) continue;
+                attribs(ch.vbo);
+                glDrawArrays(GL_TRIANGLES, 0, ch.count);
+            }
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        int cx = static_cast<int32_t>(it->first >> 32), cz = static_cast<int32_t>(it->first);
+        if (std::max(abs(cx - pcx), abs(cz - pcz)) <= VIEW + 2) { ++it; continue; }
+        Chunk& ch = it->second;
+        if (ch.vbo) glDeleteBuffers(1, &ch.vbo);
+        ch.vbo = 0;
+        ch.dirty = true;
+        if (ch.edited) ++it;  // perubahan pemain tetap disimpan di memori
+        else it = chunks.erase(it);
+    }
 }
 
 bool collides() {
@@ -121,19 +183,20 @@ void edit(bool place) {
         int x = static_cast<int>(floorf(px + dx * t));
         int y = static_cast<int>(floorf(py + 1.6f + dy * t));
         int z = static_cast<int>(floorf(pz + dz * t));
-        if (x < 0 || z < 0 || y < 0 || x >= W || z >= W) return;
+        if (y < 0) return;
         if (get(x, y, z) == AIR) { ax = x; ay = y; az = z; continue; }
         if (place) {
             if (ax < 0 || ay >= H) return;
-            world[ax][ay][az] = static_cast<uint8_t>(held);
-            if (collides()) { world[ax][ay][az] = AIR; return; }
+            cell(ax, ay, az) = static_cast<uint8_t>(held);
+            if (collides()) { cell(ax, ay, az) = AIR; return; }
             x = ax; z = az;
         } else {
-            world[x][y][z] = AIR;
+            cell(x, y, z) = AIR;
         }
+        chunkAt(floorDiv(x), floorDiv(z)).edited = true;
         for (int i = -1; i <= 1; i++) {
-            dirty[std::clamp(x + i, 0, W - 1) / CS][z / CS] = true;
-            dirty[x / CS][std::clamp(z + i, 0, W - 1) / CS] = true;
+            chunkAt(floorDiv(x + i), floorDiv(z)).dirty = true;
+            chunkAt(floorDiv(x), floorDiv(z + i)).dirty = true;
         }
         return;
     }
@@ -229,9 +292,8 @@ void main(){ o = vec4(col, 1.0); })";
     glAttachShader(prog, shader(GL_VERTEX_SHADER, vs));
     glAttachShader(prog, shader(GL_FRAGMENT_SHADER, fs));
     glLinkProgram(prog);
-    glGenBuffers(CN * CN, &vbo[0][0]);
     glGenBuffers(1, &hud);
-    std::fill(&dirty[0][0], &dirty[0][0] + CN * CN, true);
+    for (auto& c : chunks) { c.second.vbo = 0; c.second.dirty = true; }
 }
 
 void termGL() {
@@ -244,14 +306,6 @@ void termGL() {
     moveId = lookId = -1;
     mx = mz = 0;
     jumping = false;
-}
-
-void attribs(GLuint buf) {
-    glBindBuffer(GL_ARRAY_BUFFER, buf);
-    for (int i = 0; i < 2; i++) {
-        glEnableVertexAttribArray(i);
-        glVertexAttribPointer(i, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), reinterpret_cast<void*>(i * 3 * sizeof(float)));
-    }
 }
 
 void rect(std::vector<float>& v, float x, float y, float w, float h, const float* c) {
@@ -272,12 +326,7 @@ void draw() {
     glUniform2f(glGetUniformLocation(prog, "rot"), yaw, pitch);
     glUniform1f(glGetUniformLocation(prog, "asp"), static_cast<float>(sw) / sh);
     glUniform1i(glGetUniformLocation(prog, "ui"), 0);
-    for (int x = 0; x < CN; x++)
-        for (int z = 0; z < CN; z++) {
-            if (dirty[x][z]) buildChunk(x, z);
-            attribs(vbo[x][z]);
-            glDrawArrays(GL_TRIANGLES, 0, count[x][z]);
-        }
+    drawWorld();
     std::vector<float> v;
     const float white[3] = {1, 1, 1}, red[3] = {.85f, .2f, .2f}, yellow[3] = {.95f, .8f, .2f};
     const float* bc[4] = {white, red, COL[held], yellow};
@@ -312,7 +361,8 @@ double now() {
 void android_main(android_app* app) {
     app->onAppCmd = onCmd;
     app->onInputEvent = onInput;
-    generate();
+    seed = static_cast<int>(time(nullptr) % 1000);
+    py = H;
     double last = now();
     while (true) {
         int events;
