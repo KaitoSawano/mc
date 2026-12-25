@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(game C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(GLUE ${ANDROID_NDK}/sources/android/native_app_glue)
+add_library(game SHARED main.cpp ${GLUE}/android_native_app_glue.c)
+target_include_directories(game PRIVATE ${GLUE})
+target_link_options(game PRIVATE -u ANativeActivity_onCreate)
+target_link_libraries(game android EGL GLESv3 log)
